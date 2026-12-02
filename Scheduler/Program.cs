@@ -801,6 +801,7 @@ TimeSpan timeSpan3 = Stopwatch.GetElapsedTime(start3);
 Console.WriteLine($"C: Total time for 10000 jobs with long lived thread: {timeSpan3.TotalMilliseconds} ms");
 */
 
+/*
 JobQueue queue = new JobQueue();
 CountdownEvent countdown = new CountdownEvent(3);
 
@@ -862,4 +863,133 @@ Thread.Sleep(1000);
 queue3.StopProcess();
 
 Console.WriteLine($"Count after job execution: {count}");
+*/
+/*
+// Check - 1
+JobQueue queue = new JobQueue();
+
+Task task = queue.Submit(async () =>
+     {
+         await Task.Delay(100);
+         Console.WriteLine("Job 1 completed");
+     });
+
+queue.StartProcess();
+await task;
+queue.StopProcess();
+
+// Check - 2
+JobQueue queue2 = new JobQueue();
+
+Task task2 = queue2.Submit(async () =>
+     {
+         throw new Exception("Job 2 failed");
+     });
+
+queue2.StartProcess();
+try { await task2; }
+catch (Exception ex) { Console.WriteLine($"Caught: {ex.Message}"); }
+queue2.StopProcess();
+
+// Check - 3
+JobQueue queue3 = new JobQueue();
+
+Task task3 = queue3.Submit(() => (Task)null!);
+
+queue3.StartProcess();
+await task3;
+queue3.StopProcess();
+*/
+
+/*
+// Check - 4
+JobQueue queue = new JobQueue();
+CancellationTokenSource cts = new CancellationTokenSource();
+
+Task task = queue.Submit(async () =>
+{
+    await Task.Delay(100);
+    Console.WriteLine("Job 1 completed");
+},Priority.Moderate, JobOption.None, cts.Token);
+
+cts.Cancel();
+queue.StartProcess();
+await task;
+queue.StopProcess();
+
+// Check - 5
+JobQueue queue2 = new JobQueue();
+
+CancellationTokenSource cts2 = new CancellationTokenSource();
+
+Task task2 = queue2.Submit(async () =>
+{
+    await Task.Delay(1000);
+    Console.WriteLine("Job 2 completed");
+}, Priority.Moderate, JobOption.None, cts2.Token);
+
+queue2.StartProcess();
+Thread.Sleep(100);
+cts2.Cancel();
+await task2;
+queue2.StopProcess();
+
+
+// Check - 6
+JobQueue queue3 = new JobQueue();
+
+CancellationTokenSource cts3 = new CancellationTokenSource();
+
+cts3.Cancel();
+
+Task task3 = queue3.Submit(async () =>
+{
+    await Task.Delay(1000);
+    Console.WriteLine("Job 3 completed");
+}, Priority.Moderate, JobOption.None, cts3.Token);
+
+queue3.StartProcess();
+await task3;
+queue3.StopProcess();
+*/
+
+static void Report(string name, Task t) => Console.WriteLine($"{name}: {t.Status}");
+
+// 1. job USES the token
+var cts1 = new CancellationTokenSource();
+var q1 = new JobQueue();
+Task t1 = q1.Submit(async ct => { await Task.Delay(10_000, ct); Console.WriteLine("Job 1 finished"); },
+                    Priority.Moderate, cts1.Token);
+q1.StartProcess();
+Thread.Sleep(200);
+cts1.Cancel();
+q1.StopProcess();
+Report("1 (expect Canceled)", t1);
+
+// 2. job IGNORES the token
+var cts2 = new CancellationTokenSource();
+var q2 = new JobQueue();
+Task t2 = q2.Submit(async ct => { await Task.Delay(1000); Console.WriteLine("Job 2 finished"); },
+                    Priority.Moderate, cts2.Token);
+q2.StartProcess();
+Thread.Sleep(200);
+cts2.Cancel();
+q2.StopProcess();
+Report("2 (expect RanToCompletion)", t2);
+
+// 3. a real failure, no cancellation at all
+var q3 = new JobQueue();
+Task t3 = q3.Submit(async ct => { await Task.Yield(); throw new Exception("Boom"); });
+q3.StartProcess();
+Thread.Sleep(300);
+q3.StopProcess();
+Report("3 (expect Faulted)", t3);
+
+// 4. a job throws an OperationCanceledException that is NOT the caller's cancellation
+var q4 = new JobQueue();
+Task t4 = q4.Submit(async ct => { await Task.Yield(); throw new OperationCanceledException(); });
+q4.StartProcess();
+Thread.Sleep(300);
+q4.StopProcess();
+Report("4 (expect Faulted)", t4);
 

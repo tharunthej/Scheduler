@@ -57,34 +57,29 @@ namespace Scheduler
         /// <param name="action">Job that needs to be run. Normal sync jobs run on pool threads and should be short, and LongRunning is for jobs that block or run for a long time</param>
         /// <param name="priority">Priority of the job</param>
         /// <param name="option">Options for the job</param>
-        public void Submit(Action action, Priority priority = Priority.Moderate, JobOption option = JobOption.None)
+        /// <param name="cancellationToken">The token to monitor for cancellation requests</param>
+        /// <returns>The task representing an asynchronous operation, used for signaling completion</returns>
+        public Task Submit(Action action, Priority priority = Priority.Moderate, JobOption option = JobOption.None, CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(action);
-            Func<Task> wrappedAction;
-
-            switch (option)
+            Func<Task> wrappedAction = option switch
             {
-                case JobOption.None:
-                    wrappedAction = () =>  
-                    {
-                        action();
-                        return Task.CompletedTask;
-                    };
-                    break;
+                JobOption.None => () =>
+                                    {
+                                        action();
+                                        return Task.CompletedTask;
+                                    }
+                ,
+                JobOption.LongRunning => () =>
+                                    {
+                                        Task task = Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                                        return task;
+                                    }
 
-                case JobOption.LongRunning:
-                    wrappedAction = () =>
-                    {
-                        Task task = Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                        return task;
-                    };
-                    break;
-
-                default:
-                    throw new ArgumentOutOfRangeException(nameof(option), option, "Invalid job option value provided.");
-            }
-            
-            Submit(wrappedAction, priority);
+                ,
+                _ => throw new ArgumentOutOfRangeException(nameof(option), option, "Invalid job option value provided."),
+            };
+            return Submit(wrappedAction, priority, cancellationToken);
         }
 
         /// <summary>
@@ -92,8 +87,26 @@ namespace Scheduler
         /// </summary>
         /// <param name="work">Work that needs to be run asynchronously</param>
         /// <param name="priority">Priority of the work</param>
+        /// <param name="cancellationToken">The token to monitor for cancellation requests</param>
         /// <exception cref="ArgumentOutOfRangeException"></exception>
-        public void Submit(Func<Task> work, Priority priority = Priority.Moderate)
+        /// <returns>The task representing an asynchronous operation, used for signaling completion</returns>
+        public Task Submit(Func<Task> work, Priority priority = Priority.Moderate, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(work);
+
+            Func<CancellationToken, Task> workWrapper = (_ => work());
+            return Submit(workWrapper, priority, cancellationToken);
+        }
+
+        /// <summary>
+        /// Adds a job with cancellation token to queue for processing (async jobs)
+        /// </summary>
+        /// <param name="work"></param>
+        /// <param name="priority"></param>
+        /// <param name="cancellationToken"></param>
+        /// <returns>The task representing an asynchronous operation, used for signaling completion</returns>
+        /// <exception cref="ArgumentOutOfRangeException"></exception>
+        public Task Submit(Func<CancellationToken, Task> work, Priority priority = Priority.Moderate, CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(work);
 
@@ -102,14 +115,65 @@ namespace Scheduler
                 throw new ArgumentOutOfRangeException(nameof(priority), priority, "Invalid order priority value provided.");
             }
 
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            TaskCompletionSource tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            const int Queued = 0, Started = 1, Canceled = 2;
+            int state = Queued;
+            CancellationTokenRegistration registration = default;
+
+            Func<Task> wrappedWork = async () =>
+            {
+                int previous = Interlocked.CompareExchange(ref state, Started, Queued);
+                if (previous != Queued)
+                {
+                    registration.Dispose();
+                    return;
+                }
+                try
+                {
+                    Task? task = work(cancellationToken);
+                    if (task is not null)
+                    {
+                        await task;
+                    }
+                    tcs.SetResult();
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    tcs.SetCanceled(cancellationToken);
+                }
+                catch (Exception ex) 
+                {
+                    Console.WriteLine($"Exception occurred while processing job: {ex}");
+                    tcs.SetException(ex);
+                }
+                finally
+                {
+                    registration.Dispose();
+                }
+            };
+
+            registration = cancellationToken.Register(() =>
+            {
+                if (Interlocked.CompareExchange(ref state, Canceled, Queued) == Queued)
+                {
+                    tcs.SetCanceled(cancellationToken);
+                }
+            });
+
             lock (_lock)
             {
                 var timestamp = Stopwatch.GetTimestamp();
-                Job job = new Job(work, timestamp);
+                Job job = new Job(wrappedWork, timestamp);
                 _jobQueues[(int)priority].Enqueue(job);
             }
 
             _semaphore.Release();
+            return tcs.Task;  // The returned task is used for signaling completion of the job, but can be used for tracking if needed.
         }
 
         /// <summary>
