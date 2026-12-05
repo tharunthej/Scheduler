@@ -953,6 +953,7 @@ await task3;
 queue3.StopProcess();
 */
 
+/*
 static void Report(string name, Task t) => Console.WriteLine($"{name}: {t.Status}");
 
 // 1. job USES the token
@@ -992,4 +993,120 @@ q4.StartProcess();
 Thread.Sleep(300);
 q4.StopProcess();
 Report("4 (expect Faulted)", t4);
+*/
 
+/*
+static async Task Observe(string name, Task t)
+{
+    try { await t; }
+    catch (Exception ex) { Console.WriteLine($"{name}: threw {ex.GetType().Name}"); }
+    Console.WriteLine($"{name}: {t.Status}");
+}
+
+// 1. the timeout fires
+var q1 = new JobQueue();
+q1.StartProcess();
+var sw = Stopwatch.StartNew();
+await Observe("1", q1.Submit(async ct => await Task.Delay(10_000, ct),
+                             timeout: TimeSpan.FromMilliseconds(500)));
+Console.WriteLine($"1 took {sw.ElapsedMilliseconds} ms");
+q1.StopProcess();
+
+// 2. the clock starts when the job starts, not at Submit
+var q2 = new JobQueue();
+Task first = q2.Submit(async ct => await Task.Delay(1000, ct));
+Task second = q2.Submit(async ct => await Task.Delay(200, ct),
+                        timeout: TimeSpan.FromMilliseconds(500));
+q2.StartProcess();
+await Observe("2", second);
+q2.StopProcess();
+
+// 3. the caller's cancel beats the timeout
+var q3 = new JobQueue();
+var cts = new CancellationTokenSource();
+Task t3 = q3.Submit(async ct => await Task.Delay(10_000, ct),
+                    cancellationToken: cts.Token, timeout: TimeSpan.FromMilliseconds(500));
+q3.StartProcess();
+cts.CancelAfter(100);
+await Observe("3", t3);
+q3.StopProcess();
+*/
+
+// Test - 1
+Console.WriteLine("Test - 1");
+int attempts = 0;                                   // outside the job, so it survives retries
+
+var queue = new JobQueue();
+queue.StartProcess();
+
+var sw = Stopwatch.StartNew();
+Task receipt = queue.Submit(async ct =>
+{
+    int n = Interlocked.Increment(ref attempts);    // returns the new count: 1, 2, 3
+    await Task.Delay(10, ct);                       // stands in for real async work
+
+    if (n < 3)
+        throw new InvalidOperationException($"Attempt {n} failed");
+
+    Console.WriteLine($"Attempt {n} succeeded");
+}, retry: new RetryPolicy(MaxAttempts: 3, BaseDelay: TimeSpan.FromMilliseconds(100)));
+
+await receipt;
+Console.WriteLine($"{receipt.Status}, attempts = {attempts}, took {sw.ElapsedMilliseconds} ms");
+queue.StopProcess();
+
+// Test - 2
+Console.WriteLine("Test - 2");
+int attempts1 = 0;                                   // outside the job, so it survives retries
+
+JobQueue queue1 = new JobQueue();
+queue1.StartProcess();
+
+var sw1 = Stopwatch.StartNew();
+Task receipt1 = queue1.Submit(async ct =>
+{
+    int n = Interlocked.Increment(ref attempts1);    // returns the new count: 1, 2, 3
+    await Task.Delay(10, ct);                       // stands in for real async work
+
+    if (true)
+        throw new InvalidOperationException($"Attempt {n} failed");
+
+}, retry: new RetryPolicy(MaxAttempts: 3, BaseDelay: TimeSpan.FromMilliseconds(100)));
+
+try
+{
+    await receipt1;
+
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"Caught exception: {ex.Message}");
+}
+queue1.StopProcess();
+
+// Test - 3
+Console.WriteLine("Test - 3");
+int attempts2 = 0;                                   // outside the job, so it survives retries
+JobQueue queue2 = new JobQueue();
+CancellationTokenSource cts = new CancellationTokenSource();
+CancellationToken token = cts.Token;
+
+Task receipt2 = queue2.Submit(async ct =>
+{
+    int n = Interlocked.Increment(ref attempts2);
+    await Task.Delay(10, ct);
+    throw new InvalidOperationException($"Attempt {n} failed");
+}, cancellationToken: cts.Token, retry: new RetryPolicy(MaxAttempts: 5, BaseDelay: TimeSpan.FromMilliseconds(2000)));
+
+queue2.StartProcess();
+cts.CancelAfter(300);  // cancel after 300 milliseconds
+try
+{
+    await receipt2;
+
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"Caught exception: {ex.Message}");
+}
+queue2.StopProcess();
